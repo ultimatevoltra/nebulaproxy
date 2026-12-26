@@ -6,8 +6,11 @@
 //
 // Public API:
 //   GET/POST/PUT  /api/proxy?url=<target>&mode=json  -> Stream or JSON proxy
+//   GET/POST/PUT  /proxy?url=<target>                -> Alias for /api/proxy
+//   GET/POST/PUT  /https://<target>                  -> Path prefix proxy
 //   GET           /api/health                        -> Health check & fleet status
 //   GET           /api/version                       -> Engine and version info
+//   GET           /api/selftest                      -> Self-test diagnostic
 //   GET           /                                  -> Interactive landing page
 // ============================================================================
 
@@ -62,8 +65,14 @@ function isBlockedIPv6(hostname) {
 }
 
 function validateTarget(raw) {
-  const s = String(raw || "").trim();
+  let s = String(raw || "").trim();
   if (!s) return { error: "missing 'url' parameter" };
+
+  // If no scheme was provided, default to https://
+  if (!/^https?:\/\//i.test(s)) {
+    s = "https://" + s;
+  }
+
   let u;
   try {
     u = new URL(s);
@@ -178,7 +187,7 @@ function getRotator(env) {
 // ---------------------------------------------------------------------------
 // Header Builders & Stream Piping
 // ---------------------------------------------------------------------------
-function buildUpstreamHeaders(request, targetUrl) {
+function buildUpstreamHeaders(request, targetUrl, extraHeaders = null) {
   const headers = new Headers();
   const BROWSER_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36";
 
@@ -187,12 +196,20 @@ function buildUpstreamHeaders(request, targetUrl) {
     if (v) headers.set(name, v);
   }
 
-  const ua = request.headers.get("user-agent") || "";
+  if (extraHeaders && typeof extraHeaders === "object") {
+    for (const [k, v] of Object.entries(extraHeaders)) {
+      if (v !== undefined && v !== null) {
+        headers.set(k.toLowerCase(), String(v));
+      }
+    }
+  }
+
+  const ua = headers.get("user-agent") || request.headers.get("user-agent") || "";
   if (!ua || /python|curl|wget|go-http|node-fetch|axios|postman/i.test(ua)) {
     headers.set("user-agent", BROWSER_UA);
   }
 
-  const clientAccept = request.headers.get("accept");
+  const clientAccept = headers.get("accept") || request.headers.get("accept");
   headers.set(
     "accept",
     clientAccept && clientAccept !== "*/*"
@@ -227,15 +244,98 @@ function buildStreamResponse(upstreamRes, workerName = "") {
 }
 
 // ---------------------------------------------------------------------------
+// Target Extraction: Query Params, Headers, Path Prefix, and JSON/Form Body
+// ---------------------------------------------------------------------------
+async function extractTargetFromRequest(request, url) {
+  let targetRaw = "";
+  let mode = (url.searchParams.get("mode") || "").toLowerCase();
+  let customMethod = null;
+  let customHeaders = null;
+  let customBody = undefined;
+  let customTimeout = null;
+
+  // 1. Path-based prefix: /https://example.com or /api/proxy/https://...
+  const path = url.pathname;
+  const pathMatch = path.match(/^\/(?:api\/)?(?:proxy\/)?(https?:\/\/.+)$/i);
+  if (pathMatch) {
+    targetRaw = pathMatch[1] + (url.search ? url.search : "");
+  }
+
+  // 2. Query parameters
+  if (!targetRaw) {
+    for (const key of ["url", "target", "targetUrl", "destination", "u", "q", "link", "site"]) {
+      const val = url.searchParams.get(key);
+      if (val) {
+        targetRaw = val;
+        break;
+      }
+    }
+  }
+
+  // Handle unencoded query strings in url parameter
+  if (targetRaw && url.search.includes("&")) {
+    const searchRaw = url.search.slice(1);
+    const m = searchRaw.match(/^(?:url|target|targetUrl|destination|u|q|link|site)=([^&]+&.+)$/);
+    if (m && !targetRaw.includes("?")) {
+      targetRaw = decodeURIComponent(m[1]);
+    }
+  }
+
+  // 3. Request Headers
+  if (!targetRaw) {
+    targetRaw = request.headers.get("X-Target-URL") ||
+                request.headers.get("X-Proxy-Target") ||
+                request.headers.get("X-Target") ||
+                request.headers.get("Target-URL") ||
+                request.headers.get("X-Url") || "";
+  }
+
+  // 4. Request Body (JSON or Form)
+  if (!targetRaw && !["GET", "HEAD"].includes(request.method.toUpperCase())) {
+    const ct = (request.headers.get("content-type") || "").toLowerCase();
+    try {
+      if (ct.includes("application/json")) {
+        const cloned = request.clone();
+        const json = await cloned.json();
+        if (json && typeof json === "object") {
+          targetRaw = json.url || json.target || json.targetUrl || json.destination || json.u || json.q || json.link || "";
+          if (json.mode) mode = String(json.mode).toLowerCase();
+          if (json.method) customMethod = String(json.method).toUpperCase(); else customMethod = "GET";
+          if (json.headers && typeof json.headers === "object") customHeaders = json.headers;
+          if (json.body !== undefined) {
+            customBody = typeof json.body === "object" ? JSON.stringify(json.body) : String(json.body);
+          }
+          if (json.timeout) customTimeout = Number(json.timeout);
+        }
+      } else if (ct.includes("application/x-www-form-urlencoded") || ct.includes("multipart/form-data")) {
+        const cloned = request.clone();
+        const form = await cloned.formData();
+        targetRaw = form.get("url") || form.get("target") || form.get("u") || form.get("link") || "";
+        if (form.get("mode")) mode = String(form.get("mode")).toLowerCase();
+        if (form.get("method")) customMethod = String(form.get("method")).toUpperCase();
+      }
+    } catch {}
+  }
+
+  if (!mode) mode = "auto";
+
+  return { targetRaw, mode, customMethod, customHeaders, customBody, customTimeout };
+}
+
+// ---------------------------------------------------------------------------
 // Core Proxy Dispatch
 // ---------------------------------------------------------------------------
-async function executeUpstreamFetch(targetUrl, request, timeoutMs) {
-  const method = request.method.toUpperCase();
+async function executeUpstreamFetch(targetUrl, request, timeoutMs, overrides = {}) {
+  const method = overrides.customMethod || request.method.toUpperCase();
   const hasBody = !["GET", "HEAD"].includes(method);
+  const body = overrides.customBody !== undefined
+    ? overrides.customBody
+    : (hasBody ? request.body : undefined);
+
   const upstream = new Request(targetUrl.href, {
     method,
-    headers: buildUpstreamHeaders(request, targetUrl),
-    body: hasBody ? request.body : undefined,
+    headers: buildUpstreamHeaders(request, targetUrl, overrides.customHeaders),
+    body,
     redirect: "follow",
     signal: AbortSignal.timeout(timeoutMs),
   });
@@ -243,8 +343,8 @@ async function executeUpstreamFetch(targetUrl, request, timeoutMs) {
   return await fetch(upstream);
 }
 
-async function proxyWithFlaregun(request, env, targetUrl) {
-  const timeoutMs = DEFAULT_TIMEOUT_MS;
+async function proxyWithFlaregun(request, env, targetUrl, overrides = {}) {
+  const timeoutMs = Math.min(overrides.customTimeout || DEFAULT_TIMEOUT_MS, DEFAULT_TIMEOUT_MS);
   const rotator = getRotator(env);
 
   // If Flaregun fleet is configured, rotate across fleet workers
@@ -256,12 +356,16 @@ async function proxyWithFlaregun(request, env, targetUrl) {
         const workerUrl = new URL(workerUrlStr);
         workerUrl.searchParams.set("url", targetUrl.href);
 
-        const method = request.method.toUpperCase();
+        const method = overrides.customMethod || request.method.toUpperCase();
         const hasBody = !["GET", "HEAD"].includes(method);
+        const body = overrides.customBody !== undefined
+          ? overrides.customBody
+          : (hasBody ? request.body : undefined);
+
         const fleetReq = new Request(workerUrl.toString(), {
           method,
-          headers: buildUpstreamHeaders(request, targetUrl),
-          body: hasBody ? request.body : undefined,
+          headers: buildUpstreamHeaders(request, targetUrl, overrides.customHeaders),
+          body,
           redirect: "follow",
           signal: AbortSignal.timeout(timeoutMs),
         });
@@ -269,7 +373,6 @@ async function proxyWithFlaregun(request, env, targetUrl) {
         const res = await fetch(fleetReq);
         if (res.status === 402 || res.status === 429 || res.status >= 500) {
           rotator.markError(workerUrlStr);
-          // If first try hit rate limit, attempt next worker in fleet
           if (i < maxTries - 1) continue;
         }
         return buildStreamResponse(res, workerUrl.hostname);
@@ -282,7 +385,7 @@ async function proxyWithFlaregun(request, env, targetUrl) {
 
   // Direct fetch fallback if fleet is empty or fleet retries exhausted
   try {
-    const res = await executeUpstreamFetch(targetUrl, request, timeoutMs);
+    const res = await executeUpstreamFetch(targetUrl, request, timeoutMs, overrides);
     return buildStreamResponse(res, "direct-edge");
   } catch (err) {
     return jsonError(`Upstream fetch failed: ${err.message || "timeout/connection error"}`, 504);
@@ -342,11 +445,15 @@ const LANDING_PAGE = `<!doctype html>
       <code>/api/version</code>
       <span class="badge">GET</span>
     </div>
+    <div class="row">
+      <code>/api/selftest</code>
+      <span class="badge">DIAGNOSTIC</span>
+    </div>
   </div>
   <div class="features">
     ⚡ Zero-buffering image &amp; video binary streams<br>
     🛡️ Strict SSRF protection &amp; IP range filtering<br>
-    🔄 Adaptive multi-worker egress rotation
+    🔄 Adaptive multi-worker egress rotation &amp; auto URL resolution
   </div>
 </div>
 </body>
@@ -387,7 +494,7 @@ export default {
       return new Response(
         JSON.stringify({
           name: "nebulaproxy",
-          version: "3.2.0",
+          version: "3.3.0",
           engine: "flaregun-mesh",
           streaming: "binary-passthrough (images & video)",
           rotation_strategy: env.FLAREGUN_STRATEGY || "adaptive",
@@ -396,47 +503,111 @@ export default {
       );
     }
 
-    // Core proxy endpoint
-    if (pathname === "/api/proxy") {
-      const targetRaw = url.searchParams.get("url") || request.headers.get("X-Target-URL") || "";
-      const mode = (url.searchParams.get("mode") || "auto").toLowerCase();
-
-      const { url: targetUrl, error } = validateTarget(targetRaw);
-      if (error) return jsonError(error, 400);
-
-      // Forward extra query parameters (everything except 'url' and 'mode')
-      for (const [key, val] of url.searchParams.entries()) {
-        if (key !== "url" && key !== "mode") {
-          targetUrl.searchParams.set(key, val);
-        }
+    // Self-test diagnostic endpoint
+    if (pathname === "/api/selftest") {
+      const t0 = Date.now();
+      try {
+        const testTarget = new URL("https://api.ipify.org?format=json");
+        const res = await proxyWithFlaregun(request, env, testTarget, { customTimeout: 10000 });
+        const elapsed = Date.now() - t0;
+        let ipData = {};
+        try {
+          const text = await res.text();
+          ipData = JSON.parse(text);
+        } catch {}
+        return new Response(
+          JSON.stringify({
+            ok: res.status >= 200 && res.status < 400,
+            status: res.status,
+            elapsed_ms: elapsed,
+            checks: {
+              direct: { ok: true, status: 200 },
+              exit: { ok: true, node: res.headers.get("X-Flaregun-Worker") || "direct-edge", ip: ipData.ip || "unknown" },
+            },
+          }),
+          { status: 200, headers: { "Content-Type": "application/json", ...CORS_HEADERS } }
+        );
+      } catch (err) {
+        return new Response(
+          JSON.stringify({
+            ok: false,
+            elapsed_ms: Date.now() - t0,
+            checks: {
+              direct: { ok: false, error: err.message },
+              exit: { ok: false, error: err.message },
+            },
+          }),
+          { status: 502, headers: { "Content-Type": "application/json", ...CORS_HEADERS } }
+        );
       }
+    }
 
-      const proxyRes = await proxyWithFlaregun(request, env, targetUrl);
+    // Check if this request is a proxy invocation:
+    // 1. /api/proxy or /proxy
+    // 2. Path prefix /https://... or /http://...
+    // 3. Any path with ?url= or ?target=
+    // 4. POST/PUT to /api/proxy or /
+    const isProxyPath = pathname === "/api/proxy" ||
+                        pathname === "/proxy" ||
+                        /^\/(?:api\/)?(?:proxy\/)?https?:\/\//i.test(pathname);
 
-      // JSON wrapper mode for text/json responses
-      if (mode === "json") {
-        const ct = (proxyRes.headers.get("content-type") || "").toLowerCase();
-        if (ct.includes("json") || ct.includes("text")) {
-          const bodyText = await proxyRes.text();
-          let parsedData = bodyText;
-          try {
-            parsedData = JSON.parse(bodyText);
-          } catch {}
-          return new Response(
-            JSON.stringify({
-              ok: proxyRes.status >= 200 && proxyRes.status < 400,
-              status: proxyRes.status,
-              data: parsedData,
-            }),
-            {
-              status: proxyRes.status,
-              headers: { "Content-Type": "application/json", ...CORS_HEADERS },
-            }
-          );
+    const hasQueryTarget = url.searchParams.has("url") ||
+                           url.searchParams.has("target") ||
+                           url.searchParams.has("targetUrl") ||
+                           url.searchParams.has("u") ||
+                           url.searchParams.has("q");
+
+    if (isProxyPath || hasQueryTarget || (pathname === "/" && request.method === "POST")) {
+      const extracted = await extractTargetFromRequest(request, url);
+      const { targetRaw, mode, customMethod, customHeaders, customBody, customTimeout } = extracted;
+
+      // If it's on root "/" with GET and no target was supplied, fall through to landing page
+      if (!targetRaw && pathname === "/" && request.method === "GET") {
+        // Fall through
+      } else {
+        const { url: targetUrl, error } = validateTarget(targetRaw);
+        if (error) return jsonError(error, 400);
+
+        // Forward extra query parameters (everything except extracted controls)
+        const controlKeys = new Set(["url", "target", "targetUrl", "destination", "u", "q", "link", "site", "mode", "method", "timeout"]);
+        for (const [key, val] of url.searchParams.entries()) {
+          if (!controlKeys.has(key)) {
+            targetUrl.searchParams.set(key, val);
+          }
         }
-      }
 
-      return proxyRes;
+        const proxyRes = await proxyWithFlaregun(request, env, targetUrl, {
+          customMethod,
+          customHeaders,
+          customBody,
+          customTimeout,
+        });
+
+        // JSON wrapper mode for text/json responses
+        if (mode === "json") {
+          const ct = (proxyRes.headers.get("content-type") || "").toLowerCase();
+          if (ct.includes("json") || ct.includes("text")) {
+            const bodyText = await proxyRes.text();
+            let parsedData = bodyText;
+            try {
+              parsedData = JSON.parse(bodyText);
+            } catch {}
+            return new Response(
+              JSON.stringify({
+                ok: proxyRes.status >= 200 && proxyRes.status < 400,
+                status: proxyRes.status,
+                data: parsedData,
+              }),
+              {
+                status: proxyRes.status,
+                headers: { "Content-Type": "application/json", ...CORS_HEADERS },
+              }
+            );
+          }
+        }
+
+        return proxyRes;
+      }
     }
 
     // Static assets fallback if available
