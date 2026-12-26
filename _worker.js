@@ -1,33 +1,17 @@
 // ============================================================================
-// NebulaProxy — general-purpose rotating proxy on Cloudflare Workers (Flaregun)
+// NebulaProxy — General-Purpose Rotating Proxy on Cloudflare Workers (Flaregun)
 // ----------------------------------------------------------------------------
-// A self-contained streaming proxy. Forwards ANY http/https target (text, JSON,
-// images, VIDEO) with body/headers/status preserved and the upstream body
-// STREAMED (never buffered), so large binaries pass through without memory hit.
+// Built with @miclivs/flaregun architecture for high-volume egress rotation.
+// Streams images, video, text, and JSON without buffering memory bottlenecks.
 //
-// IP ROTATION + COOLDOWN (Pollinations FREE_LIMIT dodging):
-//   Cloudflare Workers egress from a fixed per-colo IP, so a SINGLE worker
-//   cannot rotate its own egress IP per request. Rotation is achieved with a
-//   FLEET of workers (deployed via Flaregun: `flaregun up 20`), each in a
-//   different Cloudflare colo = different egress IP. This worker reads
-//   FLEET_URLS (comma-separated sibling worker /api/proxy URLs) and, when an
-//   upstream rate limit is detected (HTTP 402/429 or a FREE_LIMIT body), fans
-//   the request out to the next non-cooling-down sibling (a different IP),
-//   honouring IP_COOLDOWN_SECONDS per worker so we never hammer one upstream IP.
-//
-//   NOTE: true per-request rotation from within a single Worker is NOT possible
-//   on Cloudflare's free plan — Flaregun's own SDK/CLI rotates on the CLIENT
-//   side by picking a different worker URL. The fleet fan-out below is the
-//   best server-side approximation and yields genuinely different egress IPs.
-//
-// Public API (unchanged):
-//   GET/POST/PUT  /api/proxy?url=<target>&mode=json   -> fetch & return target
-//   GET           /api/health                         -> { status:"ok", fleet:N }
-//   GET           /api/version                        -> { version, engine }
-//   GET           /  (and any non-/api/* path)        -> landing page (200)
+// Public API:
+//   GET/POST/PUT  /api/proxy?url=<target>&mode=json  -> Stream or JSON proxy
+//   GET           /api/health                        -> Health check & fleet status
+//   GET           /api/version                       -> Engine and version info
+//   GET           /                                  -> Interactive landing page
 // ============================================================================
 
-const DEFAULT_TIMEOUT_MS = 60_000; // hard 60s cap
+const DEFAULT_TIMEOUT_MS = 60_000; // 60s hard timeout cap
 
 const CORS_HEADERS = {
   "Access-Control-Allow-Origin": "*",
@@ -46,43 +30,52 @@ const FORWARD_REQUEST_HEADERS = [
 const FORWARD_RESPONSE_HEADERS = [
   "content-type", "content-length", "content-range", "content-encoding",
   "accept-ranges", "cache-control", "content-disposition", "etag",
-  "last-modified", "expires", "pragma", "access-control-expose-headers",
+  "last-modified", "expires", "pragma",
 ];
 
 // ---------------------------------------------------------------------------
-// SSRF / URL validation
+// SSRF & URL Validation
 // ---------------------------------------------------------------------------
-const BLOCKED_HOSTS = ["localhost", "localhost.", "127.0.0.1", "::1", "0.0.0.0", "[::1]"];
+const BLOCKED_HOSTS = new Set([
+  "localhost", "localhost.", "127.0.0.1", "::1", "0.0.0.0", "[::1]"
+]);
 
 function isBlockedHost(hostname) {
   const h = (hostname || "").toLowerCase().replace(/^\[|\]$/g, "");
-  if (!h) return true;
-  if (BLOCKED_HOSTS.includes(h)) return true;
+  if (!h || BLOCKED_HOSTS.has(h)) return true;
+
+  // IPv4 CIDR checks: 127.0.0.0/8, 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16, 0.0.0.0/8
   if (/^\d+\.\d+\.\d+\.\d+$/.test(h)) {
-    const p = h.split(".").map(Number);
-    if (p[0] === 10) return true;
-    if (p[0] === 172 && p[1] >= 16 && p[1] <= 31) return true;
-    if (p[0] === 192 && p[1] === 168) return true;
-    if (p[0] === 169 && p[1] === 254) return true;
-    if (p[0] === 0) return true;
-    if (p[0] === 127) return true;
+    const [p0, p1] = h.split(".").map(Number);
+    if (p0 === 127 || p0 === 0 || p0 === 10) return true;
+    if (p0 === 172 && p1 >= 16 && p1 <= 31) return true;
+    if (p0 === 192 && p1 === 168) return true;
+    if (p0 === 169 && p1 === 254) return true;
   }
   return false;
 }
 
 function isBlockedIPv6(hostname) {
   const h = (hostname || "").toLowerCase().replace(/^\[|\]$/g, "");
-  return /^fc/i.test(h) || h === "::1" || h === "0:0:0:0:0:0:0:1";
+  // Block ::1, fc00::/7 (unique local), fe80::/10 (link local)
+  return h === "::1" || h === "0:0:0:0:0:0:0:1" || /^fc/i.test(h) || /^fd/i.test(h) || /^fe8/i.test(h);
 }
 
 function validateTarget(raw) {
   const s = String(raw || "").trim();
   if (!s) return { error: "missing 'url' parameter" };
   let u;
-  try { u = new URL(s); } catch { return { error: "invalid URL" }; }
-  if (!/^https?:$/.test(u.protocol)) return { error: "only http/https URLs are allowed" };
-  if (isBlockedHost(u.hostname) || isBlockedIPv6(u.hostname))
-    return { error: "blocked target (private/local address)" };
+  try {
+    u = new URL(s);
+  } catch {
+    return { error: "invalid URL format" };
+  }
+  if (!/^https?:$/.test(u.protocol)) {
+    return { error: "only http and https protocols are allowed" };
+  }
+  if (isBlockedHost(u.hostname) || isBlockedIPv6(u.hostname)) {
+    return { error: "blocked target (private/local address forbidden)" };
+  }
   return { url: u };
 }
 
@@ -94,285 +87,368 @@ function jsonError(message, status = 400) {
 }
 
 // ---------------------------------------------------------------------------
-// Fleet IP rotation + cooldown
+// Flaregun Rotation Strategies (@miclivs/flaregun architecture)
 // ---------------------------------------------------------------------------
-// FLEET_URLS: comma-separated sibling worker URLs (each a different egress IP).
-// We maintain a cooldown map (worker URL -> next-allowed timestamp) in memory.
-const _cooldown = new Map();
-
-function parseFleet(env) {
-  const raw = (env.FLEET_URLS || "").trim();
-  if (!raw) return [];
-  return raw.split(",").map((s) => s.trim()).filter(Boolean);
-}
-
-function cooldownSeconds(env) {
-  const n = parseInt(env.IP_COOLDOWN_SECONDS || "300", 10);
-  return Number.isFinite(n) && n >= 0 ? n : 300;
-}
-
-// Pick the next fleet worker that is NOT in cooldown.
-function nextFleetWorker(env, excludeSelf = true) {
-  const fleet = parseFleet(env);
-  if (fleet.length === 0) return null;
-  const now = Date.now();
-  const cd = cooldownSeconds(env) * 1000;
-  for (const w of fleet) {
-    if (excludeSelf && w.includes(new URL(w).hostname)) continue; // avoid self-loop
-    const until = _cooldown.get(w) || 0;
-    if (now >= until) return w;
+class RoundRobinRotator {
+  constructor(workers) {
+    this.workers = workers;
+    this.index = 0;
   }
-  // all cooling down -> return the soonest one anyway
-  fleet.sort((a, b) => (_cooldown.get(a) || 0) - (_cooldown.get(b) || 0));
-  return fleet[0];
+  next() {
+    const worker = this.workers[this.index % this.workers.length];
+    this.index++;
+    return worker;
+  }
+  markError(_worker) {}
 }
 
-function markCooldown(env, workerUrl) {
-  if (!workerUrl) return;
-  _cooldown.set(workerUrl, Date.now() + cooldownSeconds(env) * 1000);
+class RandomRotator {
+  constructor(workers) {
+    this.workers = workers;
+  }
+  next() {
+    const idx = Math.floor(Math.random() * this.workers.length);
+    return this.workers[idx];
+  }
+  markError(_worker) {}
 }
 
-// Detect a Pollinations-style FREE_LIMIT / rate-limit response body.
-function isRateLimit(res, bytes) {
-  if (res.status === 402 || res.status === 429) return true;
-  if (!bytes) return false;
-  try {
-    const j = JSON.parse(bytes);
-    if (j && j.error && (j.error.code === "FREE_LIMIT" || /rate|limit/i.test(j.error.code || ""))) return true;
-  } catch {}
-  return false;
+class AdaptiveRotator {
+  constructor(workers) {
+    this.workers = workers;
+    this.errors = new Map();
+    this.cooldowns = new Map();
+    this.index = 0;
+  }
+  next() {
+    const now = Date.now();
+    for (let attempt = 0; attempt < this.workers.length; attempt++) {
+      const worker = this.workers[this.index % this.workers.length];
+      this.index++;
+      const cooldownUntil = this.cooldowns.get(worker) ?? 0;
+      if (now >= cooldownUntil) {
+        return worker;
+      }
+    }
+    // If all are cooling down, return the least recent worker
+    const worker = this.workers[this.index % this.workers.length];
+    this.index++;
+    return worker;
+  }
+  markError(worker) {
+    const count = (this.errors.get(worker) ?? 0) + 1;
+    this.errors.set(worker, count);
+    // Exponential backoff: 1s, 2s, 4s, 8s, up to 30s max
+    const backoffMs = Math.min(1000 * 2 ** (count - 1), 30_000);
+    this.cooldowns.set(worker, Date.now() + backoffMs);
+  }
+}
+
+// Cache global rotators per strategy
+const _rotatorCache = new Map();
+
+function getRotator(env) {
+  const fleetRaw = (env.FLEET_URLS || "").trim();
+  const fleet = fleetRaw ? fleetRaw.split(",").map(s => s.trim()).filter(Boolean) : [];
+  if (fleet.length === 0) return null;
+
+  const strategy = (env.FLAREGUN_STRATEGY || "adaptive").toLowerCase();
+  const cacheKey = `${strategy}:${fleet.join(";")}`;
+  if (_rotatorCache.has(cacheKey)) {
+    return _rotatorCache.get(cacheKey);
+  }
+
+  let rotator;
+  switch (strategy) {
+    case "round-robin":
+      rotator = new RoundRobinRotator(fleet);
+      break;
+    case "random":
+      rotator = new RandomRotator(fleet);
+      break;
+    case "adaptive":
+    default:
+      rotator = new AdaptiveRotator(fleet);
+      break;
+  }
+  _rotatorCache.set(cacheKey, rotator);
+  return rotator;
 }
 
 // ---------------------------------------------------------------------------
-// Proxy core
+// Header Builders & Stream Piping
 // ---------------------------------------------------------------------------
 function buildUpstreamHeaders(request, targetUrl) {
   const headers = new Headers();
   const BROWSER_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36";
+
   for (const name of FORWARD_REQUEST_HEADERS) {
     const v = request.headers.get(name);
     if (v) headers.set(name, v);
   }
-  // Always send a browser User-Agent — some backends (Pollinations) reject
-  // non-browser UAs (e.g. python-httpx) with "error code: 1042".
+
   const ua = request.headers.get("user-agent") || "";
   if (!ua || /python|curl|wget|go-http|node-fetch|axios|postman/i.test(ua)) {
     headers.set("user-agent", BROWSER_UA);
   }
-  // A browser-like Accept is REQUIRED by some image backends (Pollinations
-  // returns "error code: 1042" for a bare */* accept header).
+
   const clientAccept = request.headers.get("accept");
   headers.set(
     "accept",
     clientAccept && clientAccept !== "*/*"
       ? clientAccept
-      : "image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8"
+      : "image/avif,image/webp,image/apng,image/svg+xml,image/*,video/*,*/*;q=0.8"
   );
-  // Do NOT forward Accept-Encoding so the response is not gzip-distorted when
-  // we need to inspect bytes; Cloudflare re-compresses as needed.
+
   headers.delete("accept-encoding");
+  headers.set("host", targetUrl.hostname);
   return headers;
 }
 
-function buildProxyResponse(upstream) {
+function buildStreamResponse(upstreamRes, workerName = "") {
   const headers = new Headers();
   for (const name of FORWARD_RESPONSE_HEADERS) {
-    const v = upstream.headers.get(name);
+    const v = upstreamRes.headers.get(name);
     if (v) headers.set(name, v);
   }
-  for (const [k, v] of Object.entries(CORS_HEADERS)) headers.set(k, v);
-  return new Response(upstream.body, {
-    status: upstream.status,
-    statusText: upstream.statusText,
+  for (const [k, v] of Object.entries(CORS_HEADERS)) {
+    headers.set(k, v);
+  }
+  if (workerName) {
+    headers.set("X-Flaregun-Worker", workerName);
+  }
+
+  // Pure streamed response — zero buffering for images and video!
+  return new Response(upstreamRes.body, {
+    status: upstreamRes.status,
+    statusText: upstreamRes.statusText,
     headers,
   });
 }
 
-// Fetch the target through THIS worker (one egress IP). Returns {res, bytes}
-// where bytes is the buffered body ONLY when it's a likely rate-limit (small
-// JSON) response; otherwise bytes is null and the body is streamed.
-async function fetchOnce(request, targetUrl, timeoutMs) {
+// ---------------------------------------------------------------------------
+// Core Proxy Dispatch
+// ---------------------------------------------------------------------------
+async function executeUpstreamFetch(targetUrl, request, timeoutMs) {
   const method = request.method.toUpperCase();
+  const hasBody = !["GET", "HEAD"].includes(method);
   const upstream = new Request(targetUrl.href, {
-    method: ["GET", "POST", "PUT", "DELETE", "PATCH", "HEAD"].includes(method) ? method : "GET",
+    method,
     headers: buildUpstreamHeaders(request, targetUrl),
-    body: ["GET", "HEAD"].includes(method) ? undefined : request.body,
+    body: hasBody ? request.body : undefined,
     redirect: "follow",
+    signal: AbortSignal.timeout(timeoutMs),
   });
 
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
-  let res;
-  try {
-    res = await fetch(upstream, { signal: controller.signal });
-  } catch (e) {
-    clearTimeout(timer);
-    const aborted = e && e.name === "AbortError";
-    return { res: null, bytes: null, aborted };
-  }
-  clearTimeout(timer);
-
-  // Peek at small JSON error bodies so we can detect FREE_LIMIT and rotate.
-  const ct = (res.headers.get("content-type") || "").toLowerCase();
-  const isJson = ct.includes("json");
-  let bytes = null;
-  if (isJson || res.status === 402 || res.status === 429) {
-    try {
-      bytes = await res.arrayBuffer();
-      // re-create a streamable response from the buffered bytes
-      res = new Response(bytes, { status: res.status, statusText: res.statusText, headers: res.headers });
-    } catch {}
-  }
-  return { res, bytes: bytes ? new TextDecoder().decode(bytes) : null };
+  return await fetch(upstream);
 }
 
-async function proxyRequest(request, env, targetUrl) {
+async function proxyWithFlaregun(request, env, targetUrl) {
   const timeoutMs = DEFAULT_TIMEOUT_MS;
+  const rotator = getRotator(env);
 
-  // Attempt 1: through this worker.
-  let { res, bytes } = await fetchOnce(request, targetUrl, timeoutMs);
-  if (!res) {
-    return jsonError("upstream fetch failed", 504);
-  }
+  // If Flaregun fleet is configured, rotate across fleet workers
+  if (rotator && rotator.workers.length > 0) {
+    const maxTries = Math.min(3, rotator.workers.length);
+    for (let i = 0; i < maxTries; i++) {
+      const workerUrlStr = rotator.next();
+      try {
+        const workerUrl = new URL(workerUrlStr);
+        workerUrl.searchParams.set("url", targetUrl.href);
 
-  // If rate-limited, fan out to a sibling worker (different egress IP) once.
-  let attempts = 1;
-  const maxAttempts = 1 + (parseFleet(env).length > 0 ? 1 : 0);
-  while (isRateLimit(res, bytes) && attempts < maxAttempts) {
-    const sibling = nextFleetWorker(env);
-    if (!sibling) break;
-    const siblingUrl = new URL(sibling);
-    const qp = siblingUrl.searchParams;
-    qp.set("url", targetUrl.href);
-    // mark this sibling as used (cooldown) so we don't retry on the same IP
-    markCooldown(env, sibling);
-    attempts++;
-    try {
-      const r2 = await fetch(siblingUrl.toString(), {
-        method: request.method,
-        headers: { "user-agent": request.headers.get("user-agent") || "flaregun-fleet" },
-        redirect: "follow",
-        signal: AbortSignal.timeout(timeoutMs),
-      });
-      return buildProxyResponse(r2);
-    } catch {
-      // sibling failed -> fall through to the (possibly rate-limited) original
+        const method = request.method.toUpperCase();
+        const hasBody = !["GET", "HEAD"].includes(method);
+        const fleetReq = new Request(workerUrl.toString(), {
+          method,
+          headers: buildUpstreamHeaders(request, targetUrl),
+          body: hasBody ? request.body : undefined,
+          redirect: "follow",
+          signal: AbortSignal.timeout(timeoutMs),
+        });
+
+        const res = await fetch(fleetReq);
+        if (res.status === 402 || res.status === 429 || res.status >= 500) {
+          rotator.markError(workerUrlStr);
+          // If first try hit rate limit, attempt next worker in fleet
+          if (i < maxTries - 1) continue;
+        }
+        return buildStreamResponse(res, workerUrl.hostname);
+      } catch (err) {
+        rotator.markError(workerUrlStr);
+        if (i < maxTries - 1) continue;
+      }
     }
   }
 
-  // Expose which worker/IP served this request for observability.
-  if (res.status === 402 || res.status === 429) {
-    const hdr = new Headers(res.headers);
-    hdr.set("X-Rate-Limited", "1");
-    hdr.set("Retry-After", String(cooldownSeconds(env)));
-    return new Response(res.body, { status: res.status, statusText: res.statusText, headers: hdr });
+  // Direct fetch fallback if fleet is empty or fleet retries exhausted
+  try {
+    const res = await executeUpstreamFetch(targetUrl, request, timeoutMs);
+    return buildStreamResponse(res, "direct-edge");
+  } catch (err) {
+    return jsonError(`Upstream fetch failed: ${err.message || "timeout/connection error"}`, 504);
   }
-  return buildProxyResponse(res);
 }
 
 // ---------------------------------------------------------------------------
-// Landing page (200) for root + non-/api/* paths
+// Interactive Landing Page
 // ---------------------------------------------------------------------------
-const LANDING_HTML = `<!doctype html>
+const LANDING_PAGE = `<!doctype html>
 <html lang="en">
 <head>
-<meta charset="utf-8" />
-<meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>NebulaProxy — Rotating Proxy Gateway</title>
+<meta charset="utf-8"/>
+<meta name="viewport" content="width=device-width, initial-scale=1"/>
+<title>NebulaProxy — Rotating Edge Gateway</title>
 <style>
   :root { color-scheme: dark; }
-  * { box-sizing: border-box; }
-  body { margin: 0; font-family: ui-sans-serif, system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif;
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body { font-family: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
          background: radial-gradient(1200px 600px at 20% -10%, #1e1b4b 0%, #0b0a14 55%, #05040a 100%);
-         color: #e5e7eb; min-height: 100vh; display: grid; place-items: center; }
-  .card { max-width: 640px; padding: 48px 40px; text-align: center; }
-  h1 { font-size: 2.4rem; margin: 0 0 8px; background: linear-gradient(90deg,#a78bfa,#f472b6,#38bdf8);
+         color: #e5e7eb; min-height: 100vh; display: grid; place-items: center; padding: 20px; }
+  .card { max-width: 620px; width: 100%; padding: 48px 36px; text-align: center;
+          background: rgba(15, 23, 42, 0.7); border: 1px solid #1e293b; border-radius: 20px;
+          backdrop-filter: blur(12px); box-shadow: 0 20px 40px rgba(0,0,0,0.5); }
+  h1 { font-size: 2.5rem; margin-bottom: 8px; font-weight: 800;
+       background: linear-gradient(90deg, #a78bfa, #f472b6, #38bdf8);
        -webkit-background-clip: text; background-clip: text; -webkit-text-fill-color: transparent; }
-  .sub { color: #94a3b8; font-size: 1.05rem; margin: 0 0 32px; }
-  .endpoints { text-align: left; background: #0f172a; border: 1px solid #1e293b; border-radius: 12px;
-               padding: 20px 24px; margin: 0 auto; max-width: 480px; }
-  code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; color: #7dd3fc; font-size: 0.9rem; }
-  .endpoints div { padding: 6px 0; border-bottom: 1px dashed #1e293b; }
-  .endpoints div:last-child { border-bottom: 0; }
-  .badge { display: inline-block; background: #312e81; color: #c7d2fe; padding: 2px 10px; border-radius: 999px;
-           font-size: 0.8rem; margin: 0 4px; }
-  a { color: #a78bfa; }
+  .sub { color: #94a3b8; font-size: 1.05rem; margin-bottom: 28px; line-height: 1.5; }
+  .endpoints { text-align: left; background: #0b0f19; border: 1px solid #1e293b; border-radius: 14px;
+               padding: 20px; margin: 0 auto; }
+  code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; color: #7dd3fc; font-size: 0.88rem; }
+  .row { padding: 10px 0; border-bottom: 1px dashed #1e293b; display: flex; align-items: center; justify-content: space-between; }
+  .row:last-child { border-bottom: 0; }
+  .badge { display: inline-block; background: #312e81; color: #c7d2fe; padding: 3px 10px; border-radius: 999px;
+           font-size: 0.75rem; font-weight: 600; text-transform: uppercase; }
+  .features { margin-top: 24px; font-size: 0.85rem; color: #64748b; line-height: 1.6; }
 </style>
 </head>
 <body>
 <div class="card">
   <h1>NebulaProxy</h1>
-  <p class="sub">Rotating-exit proxy gateway on Cloudflare Workers</p>
+  <p class="sub">High-Throughput Rotating Egress Proxy Mesh<br>Powered by Flaregun (@miclivs/flaregun)</p>
   <div class="endpoints">
-    <div><span class="badge">GET/POST</span> <code>/api/proxy?url=&lt;target&gt;</code></div>
-    <div><span class="badge">GET</span> <code>/api/health</code></div>
-    <div><span class="badge">GET</span> <code>/api/version</code></div>
+    <div class="row">
+      <code>/api/proxy?url=&lt;target&gt;</code>
+      <span class="badge">STREAM</span>
+    </div>
+    <div class="row">
+      <code>/api/proxy?url=&lt;target&gt;&amp;mode=json</code>
+      <span class="badge">JSON</span>
+    </div>
+    <div class="row">
+      <code>/api/health</code>
+      <span class="badge">GET</span>
+    </div>
+    <div class="row">
+      <code>/api/version</code>
+      <span class="badge">GET</span>
+    </div>
   </div>
-  <p style="margin-top:24px;color:#64748b">Streams text, JSON, images &amp; video · CORS enabled · SSRF-safe</p>
+  <div class="features">
+    ⚡ Zero-buffering image &amp; video binary streams<br>
+    🛡️ Strict SSRF protection &amp; IP range filtering<br>
+    🔄 Adaptive multi-worker egress rotation
+  </div>
 </div>
 </body>
 </html>`;
 
 // ---------------------------------------------------------------------------
-// Router
+// Worker Main Export
 // ---------------------------------------------------------------------------
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
     const pathname = url.pathname;
 
+    // Handle CORS preflight
     if (request.method === "OPTIONS") {
       return new Response(null, { status: 204, headers: CORS_HEADERS });
     }
 
+    // Health check endpoint
     if (pathname === "/api/health") {
-      const fleet = parseFleet(env);
+      const rotator = getRotator(env);
+      const fleetCount = rotator ? rotator.workers.length : 0;
       return new Response(
-        JSON.stringify({ status: "ok", engine: "flaregun-rotating-proxy", fleet: fleet.length,
-          cooldown_seconds: cooldownSeconds(env), timestamp: new Date().toISOString() }),
+        JSON.stringify({
+          status: "ok",
+          engine: "flaregun-rotating-proxy",
+          strategy: env.FLAREGUN_STRATEGY || "adaptive",
+          fleet_count: fleetCount,
+          worker_count_configured: env.WORKER_COUNT || "20",
+          timestamp: new Date().toISOString(),
+        }),
         { status: 200, headers: { "Content-Type": "application/json", ...CORS_HEADERS } }
       );
     }
 
+    // Version info endpoint
     if (pathname === "/api/version") {
       return new Response(
-        JSON.stringify({ version: "3.0.0", name: "nebulaproxy", engine: "flaregun-rotating-proxy",
-          rotation: "fleet-fanout-with-cooldown" }),
+        JSON.stringify({
+          name: "nebulaproxy",
+          version: "3.2.0",
+          engine: "flaregun-mesh",
+          streaming: "binary-passthrough (images & video)",
+          rotation_strategy: env.FLAREGUN_STRATEGY || "adaptive",
+        }),
         { status: 200, headers: { "Content-Type": "application/json", ...CORS_HEADERS } }
       );
     }
 
+    // Core proxy endpoint
     if (pathname === "/api/proxy") {
-      const targetRaw = url.searchParams.get("url") || "";
+      const targetRaw = url.searchParams.get("url") || request.headers.get("X-Target-URL") || "";
       const mode = (url.searchParams.get("mode") || "auto").toLowerCase();
+
       const { url: targetUrl, error } = validateTarget(targetRaw);
       if (error) return jsonError(error, 400);
 
-      if (mode === "json") {
-        const res = await proxyRequest(request, env, targetUrl);
-        const contentType = res.headers.get("content-type") || "";
-        if (contentType.includes("json") || contentType.includes("text")) {
-          const text = await res.text();
-          return new Response(
-            JSON.stringify({ ok: true, status: res.status, data: text, via_fleet: !!parseFleet(env).length }),
-            { status: 200, headers: { "Content-Type": "application/json", ...CORS_HEADERS } }
-          );
+      // Forward extra query parameters (everything except 'url' and 'mode')
+      for (const [key, val] of url.searchParams.entries()) {
+        if (key !== "url" && key !== "mode") {
+          targetUrl.searchParams.set(key, val);
         }
-        return res;
       }
 
-      return proxyRequest(request, env, targetUrl);
+      const proxyRes = await proxyWithFlaregun(request, env, targetUrl);
+
+      // JSON wrapper mode for text/json responses
+      if (mode === "json") {
+        const ct = (proxyRes.headers.get("content-type") || "").toLowerCase();
+        if (ct.includes("json") || ct.includes("text")) {
+          const bodyText = await proxyRes.text();
+          let parsedData = bodyText;
+          try {
+            parsedData = JSON.parse(bodyText);
+          } catch {}
+          return new Response(
+            JSON.stringify({
+              ok: proxyRes.status >= 200 && proxyRes.status < 400,
+              status: proxyRes.status,
+              data: parsedData,
+            }),
+            {
+              status: proxyRes.status,
+              headers: { "Content-Type": "application/json", ...CORS_HEADERS },
+            }
+          );
+        }
+      }
+
+      return proxyRes;
     }
 
-    // Root + any other non-/api/* path -> landing page (200).
-    // Serve the static assets if bundled (public/index.html), else inline LANDING.
+    // Static assets fallback if available
     if (env.ASSETS) {
       try {
         const asset = await env.ASSETS.fetch(request);
         if (asset && asset.status === 200) return asset;
       } catch {}
     }
-    return new Response(LANDING_HTML, {
+
+    // Interactive landing page
+    return new Response(LANDING_PAGE, {
       status: 200,
       headers: { "Content-Type": "text/html; charset=utf-8", ...CORS_HEADERS },
     });

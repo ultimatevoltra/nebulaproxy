@@ -1,29 +1,22 @@
-# NebulaProxy — Flaregun rotating proxy (Cloudflare Workers)
 name = "nebulaproxy"
 main = "_worker.js"
 compatibility_date = "2026-01-01"
 compatibility_flags = ["nodejs_compat"]
 
-# Static UI assets (optional — directory under ./public)
+# Static UI assets (landing page)
 [assets]
 directory = "./public"
 binding = "ASSETS"
 not_found_handling = "single-page-application"
 
-# ---------------------------------------------------------------------------
-# Flaregun fleet settings. A fleet of workers (each a distinct Cloudflare egress
-# IP) is deployed via Flaregun. FLEET_URLS lists the sibling /api/proxy URLs so
-# each worker can fan out to a different egress IP on rate-limit, honouring
-# IP_COOLDOWN_SECONDS per sibling.
-# ---------------------------------------------------------------------------
+# Flaregun fleet configuration variables
 [vars]
 WORKER_COUNT = "20"
-FLAREGUN_STRATEGY = "adaptive"
-IP_COOLDOWN_SECONDS = "300"
-# FLEET_URLS is populated at deploy time (comma-separated sibling URLs) — leave
-# empty here; set via `wrangler secret put FLEET_URLS` or the dashboard.
+FLAREGUN_STRATEGY = "adaptive"   # adaptive | round-robin | random
 
-# Secrets are NOT committed — set them in the dashboard or via `wrangler secret
-# put`, or in a local .dev.vars (git-ignored). See .dev.vars.example.
-#   CF_API_TOKEN, CF_ACCOUNT_ID  -> used by `flaregun init` / CLI
-#   FLEET_URLS                   -> comma-separated sibling worker URLs
+# Notes on secrets:
+# Cloudflare API secrets should be configured via `wrangler secret put <KEY>`
+# or in the Cloudflare dashboard:
+#   - CF_API_TOKEN
+#   - CF_ACCOUNT_ID
+#   - FLEET_URLS (comma-separated list of deployed Flaregun worker endpoints)
