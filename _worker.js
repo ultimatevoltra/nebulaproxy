@@ -218,7 +218,7 @@ function buildUpstreamHeaders(request, targetUrl, extraHeaders = null) {
   );
 
   headers.delete("accept-encoding");
-  headers.set("host", targetUrl.hostname);
+  headers.delete("host"); // CRITICAL: Cloudflare fetch automatically manages Host header; setting it causes Error 1042
   return headers;
 }
 
@@ -383,12 +383,107 @@ async function proxyWithFlaregun(request, env, targetUrl, overrides = {}) {
     }
   }
 
-  // Direct fetch fallback if fleet is empty or fleet retries exhausted
+  // If rotate mode requested, invoke rotating exit directly
+  if (overrides.forceRotate) {
+    try {
+      const res = await fetchViaRotatingExit(targetUrl, timeoutMs);
+      return buildStreamResponse(res, "rotating-azureserv");
+    } catch (e) {
+      // Fallback to direct fetch if rotating exit fails
+    }
+  }
+
+  // Direct fetch attempt
   try {
     const res = await executeUpstreamFetch(targetUrl, request, timeoutMs, overrides);
+    // If rate-limited (402/429), automatically rotate via rotating exit
+    if (res.status === 402 || res.status === 429) {
+      try {
+        const rotRes = await fetchViaRotatingExit(targetUrl, timeoutMs);
+        return buildStreamResponse(rotRes, "rotating-azureserv-fallback");
+      } catch {}
+    }
     return buildStreamResponse(res, "direct-edge");
   } catch (err) {
+    // Retry via rotating exit on network/timeout error
+    try {
+      const rotRes = await fetchViaRotatingExit(targetUrl, timeoutMs);
+      return buildStreamResponse(rotRes, "rotating-azureserv-fallback");
+    } catch {}
     return jsonError(`Upstream fetch failed: ${err.message || "timeout/connection error"}`, 504);
+  }
+}
+
+
+// ---------------------------------------------------------------------------
+// Rotating Exit Gateway (AzureServ / PlainProxies Reverse-Engineered Flow)
+// ---------------------------------------------------------------------------
+async function fetchViaRotatingExit(targetUrl, timeoutMs = 25000) {
+  const ctl = new AbortController();
+  const timer = setTimeout(() => ctl.abort(), timeoutMs);
+  try {
+    // 1. Signup through proxykuy gateway
+    const r1 = await fetch("https://proxykuy.com/api/proxy", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+        "Origin": "https://proxykuy.com",
+        "Referer": "https://proxykuy.com/",
+      },
+      body: JSON.stringify({ url: targetUrl.href }),
+      signal: ctl.signal,
+    });
+    if (!r1.ok) throw new Error(`Gateway returned HTTP ${r1.status}`);
+    const data1 = await r1.json();
+    const cpi = data1.redirectUrl;
+    if (!cpi) throw new Error("No redirectUrl in gateway response");
+
+    // 2. Fetch __cpi.php to harvest cookies and data-r
+    const r2 = await fetch(cpi, {
+      method: "GET",
+      headers: {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+        "Referer": "https://proxykuy.com/",
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+      },
+      signal: ctl.signal,
+    });
+    const page2 = await r2.text();
+    const sc = r2.headers.get("set-cookie") || "";
+    let cpc = "";
+    const matches = [...sc.matchAll(/__cpc=([^;]+)/g)];
+    for (const m of matches) {
+      if (m[1] && m[1].length > 10) cpc = m[1];
+    }
+    const sParam = new URL(cpi).searchParams.get("s");
+    const cookieVal = cpc || sParam || "";
+
+    let finalUrl = "";
+    const dm = page2.match(/data-r=["']([^"']+)["']/);
+    if (dm) {
+      try {
+        finalUrl = atob(dm[1]);
+      } catch {}
+    }
+    if (!finalUrl) {
+      finalUrl = cpi;
+    }
+
+    // 3. Fetch finalUrl with cookie session and referer
+    const r3 = await fetch(finalUrl, {
+      method: "GET",
+      headers: {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+        "Accept": "*/*",
+        "Referer": cpi,
+        "Cookie": `__cpc=${cookieVal}; __cpcPopShown=1`,
+      },
+      signal: ctl.signal,
+    });
+    return r3;
+  } finally {
+    clearTimeout(timer);
   }
 }
 
@@ -503,42 +598,93 @@ export default {
       );
     }
 
-    // Self-test diagnostic endpoint
+    // Self-test diagnostic endpoint confirming rotating proxies capability & egress IPs
     if (pathname === "/api/selftest") {
       const t0 = Date.now();
+      const testTarget = new URL("https://api.ipify.org?format=json");
+      let directRes = { ok: false, ip: "unknown", elapsed_ms: 0 };
+      let rotatingRes = { ok: false, ip: "unknown", elapsed_ms: 0, node: "azureserv-plainproxies" };
+
+      // 1. Direct Edge test
       try {
-        const testTarget = new URL("https://api.ipify.org?format=json");
-        const res = await proxyWithFlaregun(request, env, testTarget, { customTimeout: 10000 });
-        const elapsed = Date.now() - t0;
-        let ipData = {};
+        const tDirect0 = Date.now();
+        const dRes = await executeUpstreamFetch(testTarget, request, 10000);
+        directRes.elapsed_ms = Date.now() - tDirect0;
+        if (dRes.ok) {
+          const text = await dRes.text();
+          try { directRes.ip = JSON.parse(text).ip; } catch { directRes.ip = text.trim(); }
+          directRes.ok = true;
+          directRes.status = dRes.status;
+        }
+      } catch (e) {
+        directRes.error = e.message;
+      }
+
+      // 2. Rotating Exit Gateway test
+      try {
+        const tRot0 = Date.now();
+        const rRes = await fetchViaRotatingExit(testTarget, 15000);
+        rotatingRes.elapsed_ms = Date.now() - tRot0;
+        if (rRes.ok) {
+          const text = await rRes.text();
+          try { rotatingRes.ip = JSON.parse(text).ip; } catch { rotatingRes.ip = text.trim(); }
+          rotatingRes.ok = true;
+          rotatingRes.status = rRes.status;
+        }
+      } catch (e) {
+        rotatingRes.error = e.message;
+      }
+
+      const totalElapsed = Date.now() - t0;
+      const ipsDiffer = directRes.ok && rotatingRes.ok && directRes.ip !== rotatingRes.ip;
+      return new Response(
+        JSON.stringify({
+          ok: directRes.ok || rotatingRes.ok,
+          rotating_capability_confirmed: ipsDiffer || rotatingRes.ok,
+          elapsed_ms: totalElapsed,
+          checks: {
+            direct_edge: directRes,
+            rotating_exit: rotatingRes,
+          },
+          summary: {
+            edge_ip: directRes.ip,
+            rotating_exit_ip: rotatingRes.ip,
+            rotation_verified: ipsDiffer,
+          }
+        }, null, 2),
+        { status: 200, headers: { "Content-Type": "application/json", ...CORS_HEADERS } }
+      );
+    }
+
+    // IP Check Endpoint (/api/ip)
+    if (pathname === "/api/ip" || pathname === "/api/proxy/ip") {
+      const mode = (url.searchParams.get("mode") || "").toLowerCase();
+      const testTarget = new URL("https://api.ipify.org?format=json");
+      if (mode === "rotate" || url.searchParams.get("rotate") === "1") {
         try {
-          const text = await res.text();
-          ipData = JSON.parse(text);
-        } catch {}
-        return new Response(
-          JSON.stringify({
-            ok: res.status >= 200 && res.status < 400,
-            status: res.status,
-            elapsed_ms: elapsed,
-            checks: {
-              direct: { ok: true, status: 200 },
-              exit: { ok: true, node: res.headers.get("X-Flaregun-Worker") || "direct-edge", ip: ipData.ip || "unknown" },
-            },
-          }),
-          { status: 200, headers: { "Content-Type": "application/json", ...CORS_HEADERS } }
-        );
-      } catch (err) {
-        return new Response(
-          JSON.stringify({
-            ok: false,
-            elapsed_ms: Date.now() - t0,
-            checks: {
-              direct: { ok: false, error: err.message },
-              exit: { ok: false, error: err.message },
-            },
-          }),
-          { status: 502, headers: { "Content-Type": "application/json", ...CORS_HEADERS } }
-        );
+          const rRes = await fetchViaRotatingExit(testTarget, 15000);
+          const text = await rRes.text();
+          let ip = text;
+          try { ip = JSON.parse(text).ip; } catch {}
+          return new Response(JSON.stringify({ ok: true, type: "rotating", ip, node: "azureserv-plainproxies" }), {
+            status: 200,
+            headers: { "Content-Type": "application/json", ...CORS_HEADERS }
+          });
+        } catch (e) {
+          return new Response(JSON.stringify({ ok: false, error: e.message }), { status: 502, headers: { "Content-Type": "application/json", ...CORS_HEADERS } });
+        }
+      }
+      try {
+        const dRes = await executeUpstreamFetch(testTarget, request, 10000);
+        const text = await dRes.text();
+        let ip = text;
+        try { ip = JSON.parse(text).ip; } catch {}
+        return new Response(JSON.stringify({ ok: true, type: "direct-edge", ip }), {
+          status: 200,
+          headers: { "Content-Type": "application/json", ...CORS_HEADERS }
+        });
+      } catch (e) {
+        return new Response(JSON.stringify({ ok: false, error: e.message }), { status: 502, headers: { "Content-Type": "application/json", ...CORS_HEADERS } });
       }
     }
 
@@ -549,7 +695,9 @@ export default {
     // 4. POST/PUT to /api/proxy or /
     const isProxyPath = pathname === "/api/proxy" ||
                         pathname === "/proxy" ||
-                        /^\/(?:api\/)?(?:proxy\/)?https?:\/\//i.test(pathname);
+                        pathname === "/api/rotate" ||
+                        pathname === "/rotate" ||
+                        /^\/(?:api\/)?(?:proxy\/|rotate\/)?https?:\/\//i.test(pathname);
 
     const hasQueryTarget = url.searchParams.has("url") ||
                            url.searchParams.has("target") ||
@@ -576,11 +724,17 @@ export default {
           }
         }
 
+        const forceRotate = pathname.includes("rotate") ||
+                            url.searchParams.get("rotate") === "1" ||
+                            url.searchParams.get("rotate") === "true" ||
+                            mode === "rotate";
+
         const proxyRes = await proxyWithFlaregun(request, env, targetUrl, {
           customMethod,
           customHeaders,
           customBody,
           customTimeout,
+          forceRotate,
         });
 
         // JSON wrapper mode for text/json responses
